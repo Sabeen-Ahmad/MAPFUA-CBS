@@ -1,0 +1,7 @@
+numpy
+scipy
+matplotlib
+pillow
+pyyaml
+pandas
+tqdm
