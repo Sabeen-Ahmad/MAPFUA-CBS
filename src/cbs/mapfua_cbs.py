@@ -77,7 +77,9 @@ class MAPFUAAStar:
                 if neighbor in closed_set:
                     continue
 
-                tentative_g = g_score[current] + 1
+                is_move = neighbor.location != current.location
+                step_cost = self.env.action_cost(is_move)
+                tentative_g = g_score[current] + step_cost
                 if tentative_g < g_score.get(neighbor, float("inf")):
                     came_from[neighbor] = current
                     g_score[neighbor] = tentative_g
@@ -97,12 +99,16 @@ class MAPFUAEnvironment(Environment):
     """
 
     VALID_POLICIES = ("static", "classic_return", "cbs_ro")
+    VALID_OBJECTIVES = ("sst_fuel", "sst_only", "fuel_sst")
 
-    def __init__(self, dimension, agents, obstacles, policy="cbs_ro"):
+    def __init__(self, dimension, agents, obstacles, policy="cbs_ro", objective="sst_fuel"):
         if policy not in self.VALID_POLICIES:
             raise ValueError(f"Unknown policy '{policy}'. Expected one of {self.VALID_POLICIES}")
+        if objective not in self.VALID_OBJECTIVES:
+            raise ValueError(f"Unknown objective '{objective}'. Expected one of {self.VALID_OBJECTIVES}")
 
         self.policy = policy
+        self.objective = objective
         obstacles_set = set(tuple(o) for o in obstacles)
         filtered_agents = []
 
@@ -166,11 +172,18 @@ class MAPFUAEnvironment(Environment):
         self.constraints = self.constraint_dict.setdefault(agent_name, Constraints())
         return self.a_star.search(agent_name)
 
+    def action_cost(self, is_move):
+        """Low-level step cost: 1 per timestep for SST, or 1 per move (+tiny time tie-break) for Fuel."""
+        if self.objective == "fuel_sst":
+            return 1.0 if is_move else 1e-5
+        return 1
+
     def compute_solution_cost(self, solution):
         """
-        Optimize Sum of Service Time (SST) over assigned agents first,
-        breaking ties by total Fuel (moves by all agents) so unassigned agents
-        do not make unnecessary moves.
+        High-level CBS cost tuple according to self.objective:
+          - 'sst_fuel': minimize (SST, Fuel)
+          - 'sst_only': minimize (SST, 0) -- no tie-break on Fuel
+          - 'fuel_sst': minimize (Fuel, SST)
         """
         sst = 0
         fuel = 0
@@ -180,6 +193,10 @@ class MAPFUAEnvironment(Environment):
             for i in range(1, len(path)):
                 if path[i].location != path[i - 1].location:
                     fuel += 1
+        if self.objective == "sst_only":
+            return (sst, 0)
+        if self.objective == "fuel_sst":
+            return (fuel, sst)
         return (sst, fuel)
 
 
@@ -197,6 +214,16 @@ class MAPFUACBS:
 
         start = HighLevelNode()
         start.constraint_dict = {agent: Constraints() for agent in self.env.agent_dict}
+
+        # Fast soundness check: two agents with identical fixed goals can never terminate conflict-free
+        fixed_goals = [
+            (info["goal"].location.x, info["goal"].location.y)
+            for info in self.env.agent_dict.values()
+            if info["goal"] is not None
+        ]
+        if len(fixed_goals) != len(set(fixed_goals)):
+            return None, self._stats(False, start_time, None)
+
         self.env.constraint_dict = start.constraint_dict
         start.solution = self.env.compute_solution()
         if not start.solution:
@@ -223,8 +250,13 @@ class MAPFUACBS:
             constraint_dict = self.env.create_constraints_from_conflict(conflict)
             for agent, new_constraint in constraint_dict.items():
                 child = HighLevelNode()
-                child.constraint_dict = deepcopy(node.constraint_dict)
-                child.constraint_dict[agent].add_constraint(new_constraint)
+                # Copy constraint map shallowly and clone only the constrained agent's sets
+                child.constraint_dict = dict(node.constraint_dict)
+                updated = Constraints()
+                updated.vertex_constraints = set(node.constraint_dict[agent].vertex_constraints)
+                updated.edge_constraints = set(node.constraint_dict[agent].edge_constraints)
+                updated.add_constraint(new_constraint)
+                child.constraint_dict[agent] = updated
                 child.solution = dict(node.solution)
 
                 self.env.constraint_dict = child.constraint_dict
@@ -285,11 +317,11 @@ class MAPFUACBS:
         return stats
 
 
-def run_instance(param, policy="cbs_ro", time_limit=60.0):
+def run_instance(param, policy="cbs_ro", objective="sst_fuel", time_limit=60.0):
     dimension = param["map"]["dimensions"]
     obstacles = param["map"].get("obstacles") or []
     agents = param["agents"]
-    env = MAPFUAEnvironment(dimension, agents, obstacles, policy=policy)
+    env = MAPFUAEnvironment(dimension, agents, obstacles, policy=policy, objective=objective)
     solver = MAPFUACBS(env, time_limit=time_limit)
     return solver.search()
 
@@ -298,6 +330,7 @@ def main():
     parser = argparse.ArgumentParser(description="Run MAPFUA CBS policies on a YAML instance.")
     parser.add_argument("param", help="Input YAML file describing map and agents")
     parser.add_argument("--policy", choices=MAPFUAEnvironment.VALID_POLICIES, default="cbs_ro")
+    parser.add_argument("--objective", choices=MAPFUAEnvironment.VALID_OBJECTIVES, default="sst_fuel")
     parser.add_argument("--all", action="store_true", help="Compare all 3 policies side by side")
     parser.add_argument("--output", help="Optional output YAML path for the schedule")
     parser.add_argument("--time-limit", type=float, default=60.0)
@@ -308,7 +341,7 @@ def main():
 
     policies = MAPFUAEnvironment.VALID_POLICIES if args.all else (args.policy,)
     for policy in policies:
-        plan, stats = run_instance(param, policy=policy, time_limit=args.time_limit)
+        plan, stats = run_instance(param, policy=policy, objective=args.objective, time_limit=args.time_limit)
         print(
             f"[{policy:14s}] solved={str(stats['solved']):5s} | "
             f"SST={stats['sst']} | Fuel={stats['fuel']} | NUA={stats['nua']} | "
