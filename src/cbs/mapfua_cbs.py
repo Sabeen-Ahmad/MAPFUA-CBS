@@ -203,9 +203,10 @@ class MAPFUAEnvironment(Environment):
 class MAPFUACBS:
     """High-level Conflict-Based Search solver with timeout & single-agent replanning."""
 
-    def __init__(self, environment, time_limit=60.0):
+    def __init__(self, environment, time_limit=60.0, focal_w=1.0):
         self.env = environment
         self.time_limit = time_limit
+        self.focal_w = focal_w
         self.nodes_expanded = 0
         self.nodes_generated = 0
 
@@ -240,7 +241,31 @@ class MAPFUACBS:
             if (time.perf_counter() - start_time) > self.time_limit:
                 return None, self._stats(False, start_time, None, timed_out=True)
 
-            _, _, node = heapq.heappop(open_heap)
+            if self.focal_w > 1.0:
+                min_cost = open_heap[0][0]
+                bound = self.focal_w * min_cost
+                focal_idx = 0
+                best_conflicts = None
+                for idx, (c, _, cand) in enumerate(open_heap):
+                    if c > bound:
+                        continue
+                    # Count conflicts up to a small cap to pick the cleanest node in focal
+                    n_conf = 0
+                    sol = cand.solution
+                    agents = list(sol.keys())
+                    for i in range(len(agents)):
+                        for j in range(i + 1, len(agents)):
+                            if self.env.get_first_conflict({agents[i]: sol[agents[i]], agents[j]: sol[agents[j]]}):
+                                n_conf += 1
+                    if best_conflicts is None or n_conf < best_conflicts:
+                        best_conflicts = n_conf
+                        focal_idx = idx
+                        if n_conf == 0:
+                            break
+                _, _, node = open_heap.pop(focal_idx)
+                heapq.heapify(open_heap)
+            else:
+                _, _, node = heapq.heappop(open_heap)
             self.nodes_expanded += 1
 
             conflict = self.env.get_first_conflict(node.solution)
@@ -317,12 +342,12 @@ class MAPFUACBS:
         return stats
 
 
-def run_instance(param, policy="cbs_ro", objective="sst_fuel", time_limit=60.0):
+def run_instance(param, policy="cbs_ro", objective="sst_fuel", time_limit=60.0, focal_w=1.0):
     dimension = param["map"]["dimensions"]
     obstacles = param["map"].get("obstacles") or []
     agents = param["agents"]
     env = MAPFUAEnvironment(dimension, agents, obstacles, policy=policy, objective=objective)
-    solver = MAPFUACBS(env, time_limit=time_limit)
+    solver = MAPFUACBS(env, time_limit=time_limit, focal_w=focal_w)
     return solver.search()
 
 
