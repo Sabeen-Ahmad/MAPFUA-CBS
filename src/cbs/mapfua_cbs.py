@@ -243,7 +243,11 @@ class MAPFUACBS:
 
             if self.focal_w > 1.0:
                 min_cost = open_heap[0][0]
-                bound = self.focal_w * min_cost
+                bound = (
+                    tuple(self.focal_w * x for x in min_cost)
+                    if isinstance(min_cost, tuple)
+                    else self.focal_w * min_cost
+                )
                 focal_idx = 0
                 best_conflicts = None
                 for idx, (c, _, cand) in enumerate(open_heap):
